@@ -299,6 +299,7 @@ class TraktAPI(ApiBase):
         [
             ("status", "status", None),
             ("status", "is_airing", lambda t: not t == "ended"),
+            ("aired_episodes", "aired_episodes", None),
             ("title", "tvshowtitle", None),
             ("first_aired", "year", lambda t: g.validate_date(t)[:4] if g.validate_date(t) else None),
             (
