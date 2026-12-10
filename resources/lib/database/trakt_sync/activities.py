@@ -1,8 +1,10 @@
+import datetime
 import time
 
 import xbmc
 import xbmcgui
 
+from resources.lib.common import tools
 from resources.lib.database import trakt_sync
 from resources.lib.database.trakt_sync import hidden
 from resources.lib.indexers import personal_tracker
@@ -11,6 +13,9 @@ from resources.lib.modules.global_lock import GlobalLock
 from resources.lib.modules.globals import g
 from resources.lib.modules.metadataHandler import MetadataHandler
 from resources.lib.modules.timeLogger import stopwatch
+
+# New episodes airing is not account activity, so re-read the watched shows at least this often to notice them
+WATCHED_SHOWS_REFRESH_INTERVAL = datetime.timedelta(hours=12)
 
 
 class TraktSyncDatabase(trakt_sync.TraktSyncDatabase):
@@ -151,7 +156,11 @@ class TraktSyncDatabase(trakt_sync.TraktSyncDatabase):
                 g.log("Activities Sync Failure: Unable to connect to Trakt or activities called too often", "error")
                 return True
 
-            if force or self.requires_update(remote_activities["all"], self.activities["all_activities"]):
+            if (
+                force
+                or self.requires_update(remote_activities["all"], self.activities["all_activities"])
+                or self._watched_shows_refresh_due()
+            ):
                 try:
                     self._check_for_first_run(silent, trakt_auth)
                     self._do_sync_acitivites(remote_activities)
@@ -195,7 +204,9 @@ class TraktSyncDatabase(trakt_sync.TraktSyncDatabase):
                 if activity[1] is not None:
                     for key in activity[1]:
                         last_activity_update = last_activity_update[key]
-                    if not self.requires_update(last_activity_update, self.activities[activity[2]]):
+                    if not self.requires_update(last_activity_update, self.activities[activity[2]]) and not (
+                        activity[2] == "shows_watched" and self._watched_shows_refresh_due()
+                    ):
                         g.log(f"Skipping {activity[0]}, does not require update")
                         continue
 
@@ -206,6 +217,10 @@ class TraktSyncDatabase(trakt_sync.TraktSyncDatabase):
                 g.log(f"Failed to sync activity: {activity[0]} - {e}")
                 self.sync_errors = True
                 continue
+
+    def _watched_shows_refresh_due(self):
+        last_refresh = tools.parse_datetime(self.activities["shows_watched"], False)
+        return last_refresh is None or datetime.datetime.utcnow() - last_refresh > WATCHED_SHOWS_REFRESH_INTERVAL
 
     def _switch_sync_identity_if_required(self):
         # Moving between Trakt and a Personal Tracker that replaces it: their ids differ, so start from scratch

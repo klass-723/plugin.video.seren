@@ -16,6 +16,9 @@ from resources.lib.modules.globals import g
 from resources.lib.modules.metadataHandler import MetadataHandler
 from resources.lib.modules.sync_lock import SyncLock
 
+# Runtime setting holding {trakt show id: aired episode count it was last milled for}
+MILLED_AIRED_COUNTS = "trakt_sync.milled_aired_counts"
+
 schema = {
     "shows_meta": {
         "columns": collections.OrderedDict(
@@ -861,6 +864,7 @@ class TraktSyncDatabase(Database):
             episodes_needs_milling = self.fetchall(query)
             if episodes_needs_milling is not None:
                 needs_milling.update({x.get('trakt_id') for x in episodes_needs_milling})
+            needs_milling.update(self._shows_with_unstored_aired_episodes(list_to_update, now))
 
         show_milling_count = len(needs_milling)
         if show_milling_count > 0:
@@ -873,6 +877,54 @@ class TraktSyncDatabase(Database):
             queue_wrapper,
             mill_episodes,
         )
+
+    def _shows_with_unstored_aired_episodes(self, shows, now):
+        """
+        Shows that Trakt says have more aired episodes than are stored locally.
+        A show is otherwise only re-milled when its dateadded moves, which for the watched list is the user's
+        last watch, so a new episode or season of a show they are caught up on never reached Next Up.
+        :param shows: Trakt show items, carrying aired_episodes
+        :type shows: list
+        :param now: Current datetime string
+        :type now: str
+        :return: Trakt ids of shows to mill
+        :rtype: set
+        """
+        get = MetadataHandler.get_trakt_info
+        remote = {
+            i.get("trakt_show_id", i.get("trakt_id")): get(i, "aired_episodes")
+            for i in shows
+            if isinstance(get(i, "aired_episodes"), int)
+        }
+        remote.pop(None, None)
+        if not remote:
+            return set()
+
+        stored = {
+            i["trakt_show_id"]: i["aired"]
+            for i in self.fetchall(
+                f"""
+                SELECT trakt_show_id, count(*) AS aired
+                FROM episodes
+                WHERE trakt_show_id IN ({','.join(map(str, remote))})
+                  AND season != 0
+                  AND Datetime(air_date) < Datetime('{now}')
+                GROUP BY trakt_show_id
+                """
+            )
+        }
+        # Some shows count more aired episodes than their seasons list, so milling can't close the gap.
+        # Remember the count each was milled for, so they are only milled again when it changes.
+        milled = g.get_runtime_setting(MILLED_AIRED_COUNTS) or {}
+        to_mill = {
+            trakt_id
+            for trakt_id, aired in remote.items()
+            if aired > stored.get(trakt_id, 0) and milled.get(str(trakt_id)) != aired
+        }
+        if to_mill:
+            milled.update({str(trakt_id): remote[trakt_id] for trakt_id in to_mill})
+            g.set_runtime_setting(MILLED_AIRED_COUNTS, milled)
+        return to_mill
 
     def mill_seasons(self, trakt_collection, queue_wrapper, mill_episodes=False):
         with SyncLock(
